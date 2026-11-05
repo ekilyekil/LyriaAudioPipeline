@@ -1,4 +1,5 @@
-﻿import datetime
+﻿import base64
+import datetime
 import glob
 import os
 import struct
@@ -38,7 +39,6 @@ class LyriaAudioPipeline:
     def __init__(self, stub_mode: bool = False) -> None:
         self.stub_mode = stub_mode or (os.getenv("LYRIA_STUB_MODE", "0") == "1")
         self.api_key = os.getenv("GEMINI_API_KEY")
-        # Externalise model name to permit dynamic fallbacks
         self.model_name = os.getenv("LYRIA_MODEL_NAME", "lyria-3-pro-preview")
 
         if self.stub_mode:
@@ -98,10 +98,7 @@ class LyriaAudioPipeline:
 
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         clean_stem = Path(output_stem).stem.strip()
-        output_filename = f"{clean_stem}_{timestamp}.wav"
-        output_path = OUTPUT_DIR / output_filename
 
-        # Baseline parameters: Purge response_mime_type and specify audio modalities
         config_args: Dict[str, Any] = {
             "response_modalities": ["AUDIO"],
             "temperature": 0.65,
@@ -110,19 +107,19 @@ class LyriaAudioPipeline:
         }
         if advanced_params:
             config_args.update(advanced_params)
-            # Guarantee response_mime_type is purged if passed dynamically
             config_args.pop("response_mime_type", None)
 
         if self.stub_mode:
-            console.print(f"[yellow][STUB][/yellow] Writing 48 kHz synthetic PCM payload to '{output_filename}'...")
+            stub_path = OUTPUT_DIR / f"{clean_stem}_{timestamp}.wav"
+            console.print(f"[yellow][STUB][/yellow] Writing 48 kHz synthetic PCM payload to '{stub_path.name}'...")
             raw_data = self._generate_synthetic_wav()
-            output_path.write_bytes(raw_data)
-            console.print(f"[green]✓ Successfully rendered (STUB):[/green] {output_path.name}")
-            return output_path
+            stub_path.write_bytes(raw_data)
+            console.print(f"[green]✓ Successfully rendered (STUB):[/green] {stub_path.name}")
+            return stub_path
 
         try:
             config = types.GenerateContentConfig(**config_args)
-            with console.status(f"[bold cyan]Dispatching '{clean_stem}' to {self.model_name}...[/bold cyan]", spinner="dots"):
+            with console.status(f"[bold cyan]Synthesising '{clean_stem}' via {self.model_name}...[/bold cyan]", spinner="dots"):
                 response = self.client.models.generate_content(
                     model=self.model_name,
                     contents=prompt,
@@ -134,19 +131,32 @@ class LyriaAudioPipeline:
                 sys.exit(1)
 
             candidate = response.candidates[0]
+
+            # Normalised enum evaluation to prevent false-positive safety halts
             finish_reason = getattr(candidate, "finish_reason", None)
-            if finish_reason and str(finish_reason).upper() not in ("STOP", "NONE", "FINISH_REASON_UNSPECIFIED"):
-                console.print(f"[bold red][Safety Guard][/bold red] Generation halted with finish_reason: {finish_reason}")
-                sys.exit(1)
+            if finish_reason:
+                raw_reason = getattr(finish_reason, "name", str(finish_reason)).upper()
+                norm_reason = raw_reason.split(".")[-1]
+                allowed_reasons = ("STOP", "NONE", "FINISH_REASON_UNSPECIFIED")
+                if norm_reason not in allowed_reasons:
+                    console.print(f"[bold red][Safety Guard][/bold red] Generation halted with finish_reason: {finish_reason}")
+                    sys.exit(1)
 
-            audio_bytes = None
-            text_feedback = []
+            audio_bytes: Optional[bytes] = None
+            detected_mime: str = "audio/wav"
+            text_feedback: List[str] = []
 
-            # Introspect parts for binary audio payload and text telemetry
+            # Inspect parts for audio byte stream and diagnostic text feedback
             if candidate.content and candidate.content.parts:
                 for part in candidate.content.parts:
-                    if getattr(part, "inline_data", None) and part.inline_data.mime_type.startswith("audio/"):
-                        audio_bytes = part.inline_data.data
+                    inline = getattr(part, "inline_data", None)
+                    if inline and getattr(inline, "mime_type", "").startswith("audio/"):
+                        detected_mime = inline.mime_type
+                        raw_payload = inline.data
+                        if isinstance(raw_payload, str):
+                            audio_bytes = base64.b64decode(raw_payload)
+                        else:
+                            audio_bytes = raw_payload
                         break
                     elif getattr(part, "text", None):
                         text_feedback.append(part.text)
@@ -157,8 +167,19 @@ class LyriaAudioPipeline:
                     console.print(f"[yellow][Model Response Text][/yellow] {' '.join(text_feedback)}")
                 sys.exit(1)
 
+            # Map file extension dynamically based on actual returned MIME type
+            ext = ".wav"
+            if "mp3" in detected_mime or "mpeg" in detected_mime:
+                ext = ".mp3"
+            elif "flac" in detected_mime:
+                ext = ".flac"
+            elif "ogg" in detected_mime:
+                ext = ".ogg"
+
+            output_filename = f"{clean_stem}_{timestamp}{ext}"
+            output_path = OUTPUT_DIR / output_filename
             output_path.write_bytes(audio_bytes)
-            console.print(f"[bold green]✓ Successfully synthesised:[/bold green] '{output_path.name}'")
+            console.print(f"[bold green]✓ Successfully synthesised ({detected_mime}):[/bold green] '{output_path.name}'")
             return output_path
 
         except Exception as exc:
@@ -231,6 +252,7 @@ if __name__ == "__main__":
             advanced_params=d50_production_settings,
         )
 
+        # Enforce rate-limit cooldown between cloud dispatches
         if index < total_tasks and not pipeline.stub_mode:
             console.print("[dim]Enforcing 5.0 s API cooldown...[/dim]")
             time.sleep(5.0)
