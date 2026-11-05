@@ -33,12 +33,13 @@ except ImportError:
 
 
 class LyriaAudioPipeline:
-    """Production audio orchestration pipeline for the Google Lyria architecture."""
+    """Production audio orchestration pipeline for Google GenAI audio architectures."""
 
     def __init__(self, stub_mode: bool = False) -> None:
         self.stub_mode = stub_mode or (os.getenv("LYRIA_STUB_MODE", "0") == "1")
         self.api_key = os.getenv("GEMINI_API_KEY")
-        self.model_name = "lyria-3-pro-preview"
+        # Externalise model name to permit dynamic fallbacks
+        self.model_name = os.getenv("LYRIA_MODEL_NAME", "lyria-3-pro-preview")
 
         if self.stub_mode:
             console.print("[yellow][STUB][/yellow] Pipeline running in deterministic offline mode.")
@@ -100,14 +101,17 @@ class LyriaAudioPipeline:
         output_filename = f"{clean_stem}_{timestamp}.wav"
         output_path = OUTPUT_DIR / output_filename
 
+        # Baseline parameters: Purge response_mime_type and specify audio modalities
         config_args: Dict[str, Any] = {
-            "response_mime_type": "audio/wav",
+            "response_modalities": ["AUDIO"],
             "temperature": 0.65,
             "top_p": 0.90,
             "top_k": 40,
         }
         if advanced_params:
             config_args.update(advanced_params)
+            # Guarantee response_mime_type is purged if passed dynamically
+            config_args.pop("response_mime_type", None)
 
         if self.stub_mode:
             console.print(f"[yellow][STUB][/yellow] Writing 48 kHz synthetic PCM payload to '{output_filename}'...")
@@ -118,7 +122,7 @@ class LyriaAudioPipeline:
 
         try:
             config = types.GenerateContentConfig(**config_args)
-            with console.status(f"[bold cyan]Synthesising '{clean_stem}' via Lyria 3 Pro...[/bold cyan]", spinner="dots"):
+            with console.status(f"[bold cyan]Dispatching '{clean_stem}' to {self.model_name}...[/bold cyan]", spinner="dots"):
                 response = self.client.models.generate_content(
                     model=self.model_name,
                     contents=prompt,
@@ -136,14 +140,21 @@ class LyriaAudioPipeline:
                 sys.exit(1)
 
             audio_bytes = None
+            text_feedback = []
+
+            # Introspect parts for binary audio payload and text telemetry
             if candidate.content and candidate.content.parts:
                 for part in candidate.content.parts:
-                    if part.inline_data and part.inline_data.mime_type.startswith("audio/"):
+                    if getattr(part, "inline_data", None) and part.inline_data.mime_type.startswith("audio/"):
                         audio_bytes = part.inline_data.data
                         break
+                    elif getattr(part, "text", None):
+                        text_feedback.append(part.text)
 
             if not audio_bytes:
                 console.print(f"[bold red][Pipeline Error][/bold red] No audio byte stream returned for '{clean_stem}'.")
+                if text_feedback:
+                    console.print(f"[yellow][Model Response Text][/yellow] {' '.join(text_feedback)}")
                 sys.exit(1)
 
             output_path.write_bytes(audio_bytes)
@@ -156,18 +167,16 @@ class LyriaAudioPipeline:
 
 
 def load_batch_prompts() -> List[Tuple[str, str]]:
-    """Automatically discover the newest text file in INPUT_DIR and parse blocks."""
+    """Implement Drop-and-Go discovery and parse multitrack delimiter syntax."""
     prompt_files = glob.glob(str(INPUT_DIR / "*.txt"))
     if not prompt_files:
         console.print("[bold red][Error][/bold red] No prompt files found in input/ directory.")
         sys.exit(1)
 
-    # Resolve latest modified text file dynamically
     latest_file = Path(max(prompt_files, key=os.path.getmtime))
     console.print(f"[cyan][Drop-and-Go][/cyan] Ingesting prompt catalogue: '{latest_file.name}'")
     raw_content = latest_file.read_text(encoding="utf-8")
 
-    # Parse distinct prompts delimited by markdown horizontal rules
     raw_blocks = raw_content.split("---")
     parsed_prompts: List[Tuple[str, str]] = []
 
@@ -175,12 +184,19 @@ def load_batch_prompts() -> List[Tuple[str, str]]:
         lines = [line.strip() for line in block.strip().splitlines() if line.strip()]
         if not lines:
             continue
+
         stem = lines[0]
         prompt_text = " ".join(lines[1:])
+
         if not prompt_text:
             console.print(f"[bold red][Error][/bold red] Block {idx} ('{stem}') has no prompt body.")
             sys.exit(1)
+
         parsed_prompts.append((stem, prompt_text))
+
+    if not parsed_prompts:
+        console.print("[bold red][Error][/bold red] Ingested file contains no valid prompt blocks.")
+        sys.exit(1)
 
     return parsed_prompts
 
@@ -200,12 +216,10 @@ if __name__ == "__main__":
 
     pipeline = LyriaAudioPipeline()
 
-    # Controlled Grain parameters for Roland D-50 emulation
     d50_production_settings = {
         "temperature": 0.65,
         "top_p": 0.90,
         "top_k": 40,
-        "response_mime_type": "audio/wav",
     }
 
     total_tasks = len(batch)
@@ -217,7 +231,6 @@ if __name__ == "__main__":
             advanced_params=d50_production_settings,
         )
 
-        # Enforce rate-limit cooldown between cloud dispatches
         if index < total_tasks and not pipeline.stub_mode:
             console.print("[dim]Enforcing 5.0 s API cooldown...[/dim]")
             time.sleep(5.0)
