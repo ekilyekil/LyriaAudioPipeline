@@ -1,0 +1,38 @@
+﻿# Python Environment
+.venv/
+__pycache__/
+*.py[cod]
+*.class
+
+# Security & Secrets
+.env
+*.env
+secrets.json
+
+# OS & Editor Specific
+.DS_Store
+Thumbs.db
+desktop.ini
+.BIN/
+.vscode/
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+*.code-workspace
+.idea/
+
+# Testing & Tools
+.pytest_cache/
+.mypy_cache/
+.coverage
+
+# Packaging
+build/
+dist/
+*.egg-info/
+
+# Project Directories (SCHLOP! Standard)
+input/
+output/
+*_files/
