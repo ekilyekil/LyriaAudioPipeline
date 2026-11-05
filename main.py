@@ -90,11 +90,11 @@ class LyriaAudioPipeline:
         prompt: str,
         output_stem: str,
         advanced_params: Optional[Dict[str, Any]] = None,
-    ) -> Path:
+    ) -> Optional[Path]:
         """Execute audio generation and output safely to the anchored OUTPUT_DIR."""
         if not prompt or not prompt.strip():
             console.print("[bold red][Error][/bold red] Cannot generate track from an empty prompt payload.")
-            sys.exit(1)
+            return None
 
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         clean_stem = Path(output_stem).stem.strip()
@@ -128,25 +128,15 @@ class LyriaAudioPipeline:
 
             if not response.candidates or len(response.candidates) == 0:
                 console.print(f"[bold red][Error][/bold red] No candidates returned for '{clean_stem}'.")
-                sys.exit(1)
+                return None
 
             candidate = response.candidates[0]
 
-            # Normalised enum evaluation to prevent false-positive safety halts
-            finish_reason = getattr(candidate, "finish_reason", None)
-            if finish_reason:
-                raw_reason = getattr(finish_reason, "name", str(finish_reason)).upper()
-                norm_reason = raw_reason.split(".")[-1]
-                allowed_reasons = ("STOP", "NONE", "FINISH_REASON_UNSPECIFIED")
-                if norm_reason not in allowed_reasons:
-                    console.print(f"[bold red][Safety Guard][/bold red] Generation halted with finish_reason: {finish_reason}")
-                    sys.exit(1)
-
+            # Payload-first extraction: inspect parts directly
             audio_bytes: Optional[bytes] = None
-            detected_mime: str = "audio/wav"
+            detected_mime: str = "audio/mpeg"
             text_feedback: List[str] = []
 
-            # Inspect parts for audio byte stream and diagnostic text feedback
             if candidate.content and candidate.content.parts:
                 for part in candidate.content.parts:
                     inline = getattr(part, "inline_data", None)
@@ -161,21 +151,25 @@ class LyriaAudioPipeline:
                     elif getattr(part, "text", None):
                         text_feedback.append(part.text)
 
+            # Defensive Safety Check: only halt if no audio was extracted AND finish reason is explicitly harmful
+            finish_reason = getattr(candidate, "finish_reason", None)
+            if finish_reason:
+                raw_reason = getattr(finish_reason, "name", str(finish_reason)).upper()
+                norm_reason = raw_reason.split(".")[-1]
+                blocked_reasons = ("SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII")
+                if norm_reason in blocked_reasons and not audio_bytes:
+                    console.print(f"[bold red][Safety Guard][/bold red] Generation blocked with finish_reason: {finish_reason}")
+                    if text_feedback:
+                        console.print(f"[yellow][Model Response Text][/yellow] {' '.join(text_feedback)}")
+                    return None
+
             if not audio_bytes:
                 console.print(f"[bold red][Pipeline Error][/bold red] No audio byte stream returned for '{clean_stem}'.")
                 if text_feedback:
                     console.print(f"[yellow][Model Response Text][/yellow] {' '.join(text_feedback)}")
-                sys.exit(1)
+                return None
 
-            # Map file extension dynamically based on actual returned MIME type
-            ext = ".wav"
-            if "mp3" in detected_mime or "mpeg" in detected_mime:
-                ext = ".mp3"
-            elif "flac" in detected_mime:
-                ext = ".flac"
-            elif "ogg" in detected_mime:
-                ext = ".ogg"
-
+            ext = ".mp3" if "mpeg" in detected_mime or "mp3" in detected_mime else ".wav"
             output_filename = f"{clean_stem}_{timestamp}{ext}"
             output_path = OUTPUT_DIR / output_filename
             output_path.write_bytes(audio_bytes)
@@ -184,7 +178,7 @@ class LyriaAudioPipeline:
 
         except Exception as exc:
             console.print(f"[bold red][Pipeline Execution Failed][/bold red] {exc}")
-            sys.exit(1)
+            return None
 
 
 def load_batch_prompts() -> List[Tuple[str, str]]:
@@ -243,18 +237,38 @@ if __name__ == "__main__":
         "top_k": 40,
     }
 
+    results: List[Tuple[str, str]] = []
     total_tasks = len(batch)
+
     for index, (stem, prompt_text) in enumerate(batch, start=1):
         console.print(f"\n[bold yellow]Processing [{index}/{total_tasks}]:[/bold yellow] [bold white]{stem}[/bold white]")
-        pipeline.generate_track(
+        rendered_file = pipeline.generate_track(
             prompt=prompt_text,
             output_stem=stem,
             advanced_params=d50_production_settings,
         )
 
-        # Enforce rate-limit cooldown between cloud dispatches
+        if rendered_file:
+            results.append((stem, f"[green]SUCCESS: {rendered_file.name}[/green]"))
+        else:
+            results.append((stem, "[red]FAILED[/red]"))
+
         if index < total_tasks and not pipeline.stub_mode:
             console.print("[dim]Enforcing 5.0 s API cooldown...[/dim]")
             time.sleep(5.0)
 
-    console.print("\n[bold green]✓ Batch production sequence complete. All tracks rendered to output/.[/bold green]")
+    # Production Run Summary Table
+    summary_table = Table(title="Batch Production Run Summary")
+    summary_table.add_column("Stem ID", style="magenta")
+    summary_table.add_column("Status", justify="left")
+    for stem, status in results:
+        summary_table.add_row(stem, status)
+    console.print("\n")
+    console.print(summary_table)
+
+    successful_count = sum(1 for _, s in results if "SUCCESS" in s)
+    if successful_count == 0 and not pipeline.stub_mode:
+        console.print("\n[bold red][Error][/bold red] All synthesis tasks failed.")
+        sys.exit(1)
+
+    console.print(f"\n[bold green]✓ Sequence complete. {successful_count}/{total_tasks} tracks rendered to output/.[/bold green]")
