@@ -3,11 +3,13 @@ import glob
 import os
 import struct
 import sys
+import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
 from rich.console import Console
+from rich.table import Table
 
 # ==============================================================================
 # Pathlib Boilerplate (SCHLOP! Standard §1.3)
@@ -39,14 +41,14 @@ class LyriaAudioPipeline:
         self.model_name = "lyria-3-pro-preview"
 
         if self.stub_mode:
-            console.print("[yellow][STUB][/yellow] Initialised in deterministic stub mode.")
+            console.print("[yellow][STUB][/yellow] Pipeline running in deterministic offline mode.")
             self.client = None
             return
 
         if not self.api_key:
             console.print(
                 "[bold red][Error][/bold red] GEMINI_API_KEY environment variable is missing.\n"
-                "Provide an API key in .env or set LYRIA_STUB_MODE=1 to run offline."
+                "Populate .env with your credentials or set LYRIA_STUB_MODE=1."
             )
             sys.exit(1)
 
@@ -57,7 +59,7 @@ class LyriaAudioPipeline:
         self.client = genai.Client(api_key=self.api_key)
 
     def _generate_synthetic_wav(self, duration_seconds: float = 1.0, sample_rate: int = 48000) -> bytes:
-        """Synthesise a deterministic, silent 48 kHz 16-bit PCM WAV container for offline testing."""
+        """Synthesise a deterministic, silent 48 kHz 16-bit PCM WAV container for offline validation."""
         num_samples = int(duration_seconds * sample_rate)
         byte_rate = sample_rate * 2
         block_align = 2
@@ -88,48 +90,43 @@ class LyriaAudioPipeline:
         output_stem: str,
         advanced_params: Optional[Dict[str, Any]] = None,
     ) -> Path:
-        """Generate high-fidelity audio with real-time telemetry and defensive parsing."""
+        """Execute audio generation and output safely to the anchored OUTPUT_DIR."""
         if not prompt or not prompt.strip():
-            console.print("[bold red][Error][/bold red] Cannot generate track from an empty prompt.")
+            console.print("[bold red][Error][/bold red] Cannot generate track from an empty prompt payload.")
             sys.exit(1)
 
-        # Create timestamped filename to prevent destructive overwriting
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        clean_stem = Path(output_stem).stem
+        clean_stem = Path(output_stem).stem.strip()
         output_filename = f"{clean_stem}_{timestamp}.wav"
         output_path = OUTPUT_DIR / output_filename
 
         config_args: Dict[str, Any] = {
             "response_mime_type": "audio/wav",
-            "temperature": 0.7,
-            "top_p": 0.95,
+            "temperature": 0.65,
+            "top_p": 0.90,
+            "top_k": 40,
         }
         if advanced_params:
             config_args.update(advanced_params)
 
-        console.print(f"[cyan][Pipeline][/cyan] Targeting output: '{output_filename}'")
-        console.print(f"[cyan][Parameters][/cyan] {config_args}")
-
         if self.stub_mode:
-            console.print(f"[yellow][STUB][/yellow] Synthesising 48 kHz offline PCM payload...")
+            console.print(f"[yellow][STUB][/yellow] Writing 48 kHz synthetic PCM payload to '{output_filename}'...")
             raw_data = self._generate_synthetic_wav()
             output_path.write_bytes(raw_data)
-            console.print(f"[green]✓ Successfully rendered (STUB):[/green] {output_path}")
+            console.print(f"[green]✓ Successfully rendered (STUB):[/green] {output_path.name}")
             return output_path
 
         try:
             config = types.GenerateContentConfig(**config_args)
-            
-            with console.status("[bold cyan]Dispatching synthesis request to Lyria 3 Pro...[/bold cyan]", spinner="dots"):
+            with console.status(f"[bold cyan]Synthesising '{clean_stem}' via Lyria 3 Pro...[/bold cyan]", spinner="dots"):
                 response = self.client.models.generate_content(
                     model=self.model_name,
                     contents=prompt,
                     config=config,
                 )
 
-            # Defensive Candidate & Safety Inspection (§3.2)
             if not response.candidates or len(response.candidates) == 0:
-                console.print("[bold red][Pipeline Error][/bold red] No candidates returned by remote model.")
+                console.print(f"[bold red][Error][/bold red] No candidates returned for '{clean_stem}'.")
                 sys.exit(1)
 
             candidate = response.candidates[0]
@@ -146,11 +143,11 @@ class LyriaAudioPipeline:
                         break
 
             if not audio_bytes:
-                console.print("[bold red][Pipeline Error][/bold red] Model response contained no audio payload.")
+                console.print(f"[bold red][Pipeline Error][/bold red] No audio byte stream returned for '{clean_stem}'.")
                 sys.exit(1)
 
             output_path.write_bytes(audio_bytes)
-            console.print(f"[bold green]✓ Successfully synthesised and saved:[/bold green] '{output_path}'")
+            console.print(f"[bold green]✓ Successfully synthesised:[/bold green] '{output_path.name}'")
             return output_path
 
         except Exception as exc:
@@ -158,38 +155,71 @@ class LyriaAudioPipeline:
             sys.exit(1)
 
 
-def resolve_input_prompt() -> str:
-    """Implement Drop-and-Go input discovery (§3.1) with default fallback."""
-    text_files = glob.glob(str(INPUT_DIR / "*.txt"))
-    if text_files:
-        latest_file = Path(max(text_files, key=os.path.getmtime))
-        console.print(f"[cyan][Drop-and-Go][/cyan] Discovered prompt source: '{latest_file.name}'")
-        content = latest_file.read_text(encoding="utf-8").strip()
-        if content:
-            return content
+def load_batch_prompts() -> List[Tuple[str, str]]:
+    """Automatically discover the newest text file in INPUT_DIR and parse blocks."""
+    prompt_files = glob.glob(str(INPUT_DIR / "*.txt"))
+    if not prompt_files:
+        console.print("[bold red][Error][/bold red] No prompt files found in input/ directory.")
+        sys.exit(1)
 
-    return (
-        "An avant-garde industrial soundscape. A heavy, distorted analog synth bassline "
-        "evolving over a geometric, syncopated electronic pulse. Raw acoustic grain, "
-        "48 kHz, deep atmospheric space."
-    )
+    # Resolve latest modified text file dynamically
+    latest_file = Path(max(prompt_files, key=os.path.getmtime))
+    console.print(f"[cyan][Drop-and-Go][/cyan] Ingesting prompt catalogue: '{latest_file.name}'")
+    raw_content = latest_file.read_text(encoding="utf-8")
+
+    # Parse distinct prompts delimited by markdown horizontal rules
+    raw_blocks = raw_content.split("---")
+    parsed_prompts: List[Tuple[str, str]] = []
+
+    for idx, block in enumerate(raw_blocks, start=1):
+        lines = [line.strip() for line in block.strip().splitlines() if line.strip()]
+        if not lines:
+            continue
+        stem = lines[0]
+        prompt_text = " ".join(lines[1:])
+        if not prompt_text:
+            console.print(f"[bold red][Error][/bold red] Block {idx} ('{stem}') has no prompt body.")
+            sys.exit(1)
+        parsed_prompts.append((stem, prompt_text))
+
+    return parsed_prompts
 
 
 if __name__ == "__main__":
-    console.print("[bold cyan]SCHLOP! Studio Lyria Live Orchestration Engine[/bold cyan]")
+    console.print("[bold cyan]SCHLOP! Studio Lyria Batch Production Engine[/bold cyan]")
+    batch = load_batch_prompts()
+
+    table = Table(title="Queued Audio Synthesis Tasks")
+    table.add_column("Index", justify="right", style="cyan")
+    table.add_column("Stem ID", style="magenta")
+    table.add_column("Prompt Excerpt", style="green")
+
+    for i, (stem, prompt) in enumerate(batch, start=1):
+        table.add_row(str(i), stem, prompt[:75] + "...")
+    console.print(table)
+
     pipeline = LyriaAudioPipeline()
 
-    prompt_payload = resolve_input_prompt()
-
-    # Preset 1: The "Beautiful Monster"
-    chaos_settings = {
-        "temperature": 1.2,
-        "top_p": 0.88,
-        "top_k": 80,
+    # Controlled Grain parameters for Roland D-50 emulation
+    d50_production_settings = {
+        "temperature": 0.65,
+        "top_p": 0.90,
+        "top_k": 40,
         "response_mime_type": "audio/wav",
     }
-    pipeline.generate_track(
-        prompt=prompt_payload,
-        output_stem="experimental_chaos",
-        advanced_params=chaos_settings,
-    )
+
+    total_tasks = len(batch)
+    for index, (stem, prompt_text) in enumerate(batch, start=1):
+        console.print(f"\n[bold yellow]Processing [{index}/{total_tasks}]:[/bold yellow] [bold white]{stem}[/bold white]")
+        pipeline.generate_track(
+            prompt=prompt_text,
+            output_stem=stem,
+            advanced_params=d50_production_settings,
+        )
+
+        # Enforce rate-limit cooldown between cloud dispatches
+        if index < total_tasks and not pipeline.stub_mode:
+            console.print("[dim]Enforcing 5.0 s API cooldown...[/dim]")
+            time.sleep(5.0)
+
+    console.print("\n[bold green]✓ Batch production sequence complete. All tracks rendered to output/.[/bold green]")
