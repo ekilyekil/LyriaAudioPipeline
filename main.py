@@ -2,6 +2,7 @@
 import datetime
 import glob
 import os
+import re
 import struct
 import sys
 import time
@@ -31,6 +32,18 @@ try:
 except ImportError:
     genai = None
     types = None
+
+
+def sanitize_stem(raw_stem: str) -> str:
+    """Sanitise prompt stem into a safe filename while preserving decimal indices."""
+    stem = raw_stem.strip()
+    # Replace illegal filesystem characters: \ / : * ? " < > |
+    stem = re.sub(r'[\\/*?:"<>|]', "_", stem)
+    # Normalise whitespace sequences to underscores
+    stem = re.sub(r"\s+", "_", stem)
+    # Strip trailing dots or spaces disallowed by Windows filesystem
+    stem = stem.rstrip(". ")
+    return stem or "unnamed_track"
 
 
 class LyriaAudioPipeline:
@@ -85,19 +98,14 @@ class LyriaAudioPipeline:
         )
         return header + (b"\x00" * data_size)
 
-    def generate_track(
+    def _dispatch_single_attempt(
         self,
         prompt: str,
-        output_stem: str,
+        clean_stem: str,
         advanced_params: Optional[Dict[str, Any]] = None,
-    ) -> Optional[Path]:
-        """Execute audio generation and output safely to the anchored OUTPUT_DIR."""
-        if not prompt or not prompt.strip():
-            console.print("[bold red][Error][/bold red] Cannot generate track from an empty prompt payload.")
-            return None
-
+    ) -> Tuple[Optional[Path], bool, str]:
+        """Dispatch a single generation attempt. Returns (Path, should_retry, reason)."""
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        clean_stem = Path(output_stem).stem.strip()
 
         config_args: Dict[str, Any] = {
             "response_modalities": ["AUDIO"],
@@ -114,8 +122,7 @@ class LyriaAudioPipeline:
             console.print(f"[yellow][STUB][/yellow] Writing 48 kHz synthetic PCM payload to '{stub_path.name}'...")
             raw_data = self._generate_synthetic_wav()
             stub_path.write_bytes(raw_data)
-            console.print(f"[green]✓ Successfully rendered (STUB):[/green] {stub_path.name}")
-            return stub_path
+            return stub_path, False, "STUB_SUCCESS"
 
         try:
             config = types.GenerateContentConfig(**config_args)
@@ -127,12 +134,9 @@ class LyriaAudioPipeline:
                 )
 
             if not response.candidates or len(response.candidates) == 0:
-                console.print(f"[bold red][Error][/bold red] No candidates returned for '{clean_stem}'.")
-                return None
+                return None, True, "NO_CANDIDATES"
 
             candidate = response.candidates[0]
-
-            # Payload-first extraction: inspect parts directly
             audio_bytes: Optional[bytes] = None
             detected_mime: str = "audio/mpeg"
             text_feedback: List[str] = []
@@ -151,34 +155,81 @@ class LyriaAudioPipeline:
                     elif getattr(part, "text", None):
                         text_feedback.append(part.text)
 
-            # Defensive Safety Check: only halt if no audio was extracted AND finish reason is explicitly harmful
             finish_reason = getattr(candidate, "finish_reason", None)
             if finish_reason:
                 raw_reason = getattr(finish_reason, "name", str(finish_reason)).upper()
                 norm_reason = raw_reason.split(".")[-1]
                 blocked_reasons = ("SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII")
                 if norm_reason in blocked_reasons and not audio_bytes:
-                    console.print(f"[bold red][Safety Guard][/bold red] Generation blocked with finish_reason: {finish_reason}")
+                    reason_msg = f"SAFETY_BLOCK ({finish_reason})"
                     if text_feedback:
-                        console.print(f"[yellow][Model Response Text][/yellow] {' '.join(text_feedback)}")
-                    return None
+                        reason_msg += f": {' '.join(text_feedback)}"
+                    return None, False, reason_msg
 
             if not audio_bytes:
-                console.print(f"[bold red][Pipeline Error][/bold red] No audio byte stream returned for '{clean_stem}'.")
+                err_summary = "EMPTY_AUDIO_STREAM"
                 if text_feedback:
-                    console.print(f"[yellow][Model Response Text][/yellow] {' '.join(text_feedback)}")
-                return None
+                    err_summary += f" [Model: {' '.join(text_feedback)}]"
+                return None, True, err_summary
 
             ext = ".mp3" if "mpeg" in detected_mime or "mp3" in detected_mime else ".wav"
             output_filename = f"{clean_stem}_{timestamp}{ext}"
             output_path = OUTPUT_DIR / output_filename
             output_path.write_bytes(audio_bytes)
-            console.print(f"[bold green]✓ Successfully synthesised ({detected_mime}):[/bold green] '{output_path.name}'")
-            return output_path
+            return output_path, False, f"SUCCESS ({detected_mime})"
 
         except Exception as exc:
-            console.print(f"[bold red][Pipeline Execution Failed][/bold red] {exc}")
-            return None
+            exc_str = str(exc)
+            # Permanent configuration errors should not be retried
+            if "400" in exc_str or "INVALID_ARGUMENT" in exc_str:
+                return None, False, f"INVALID_ARGUMENT: {exc_str}"
+            if "401" in exc_str or "403" in exc_str:
+                return None, False, f"AUTH_ERROR: {exc_str}"
+            return None, True, f"NETWORK_EXCEPTION: {exc_str}"
+
+    def generate_track_with_retry(
+        self,
+        prompt: str,
+        output_stem: str,
+        advanced_params: Optional[Dict[str, Any]] = None,
+        max_retries: int = 3,
+        initial_delay: float = 5.0,
+    ) -> Tuple[Optional[Path], int, str]:
+        """Execute track generation with exponential backoff on transient errors."""
+        if not prompt or not prompt.strip():
+            console.print("[bold red][Error][/bold red] Cannot generate track from an empty prompt payload.")
+            return None, 0, "EMPTY_PROMPT"
+
+        clean_stem = sanitize_stem(output_stem)
+        delay = initial_delay
+        last_reason = "UNKNOWN"
+
+        for attempt in range(1, max_retries + 1):
+            if attempt > 1:
+                console.print(
+                    f"[yellow][Retry][/yellow] Retry attempt {attempt}/{max_retries} for "
+                    f"'{clean_stem}' after {delay:.1f} s backoff..."
+                )
+                time.sleep(delay)
+                delay *= 2.0
+
+            output_path, should_retry, reason = self._dispatch_single_attempt(
+                prompt=prompt,
+                clean_stem=clean_stem,
+                advanced_params=advanced_params,
+            )
+            last_reason = reason
+
+            if output_path is not None:
+                console.print(f"[bold green]✓ Synthesised successfully on attempt {attempt}:[/bold green] '{output_path.name}'")
+                return output_path, attempt, reason
+
+            console.print(f"[bold red][Attempt {attempt} Failed][/bold red] Reason: {reason}")
+            if not should_retry:
+                console.print(f"[bold red][Non-Retryable][/bold red] Halting retries for '{clean_stem}'.")
+                return None, attempt, reason
+
+        return None, max_retries, f"EXHAUSTED_RETRIES ({last_reason})"
 
 
 def load_batch_prompts() -> List[Tuple[str, str]]:
@@ -217,7 +268,7 @@ def load_batch_prompts() -> List[Tuple[str, str]]:
 
 
 if __name__ == "__main__":
-    console.print("[bold cyan]SCHLOP! Studio Lyria Batch Production Engine[/bold cyan]")
+    console.print("[bold cyan]SCHLOP! Studio Lyria Batch Production Engine (v1.1 Resilient)[/bold cyan]")
     batch = load_batch_prompts()
 
     table = Table(title="Queued Audio Synthesis Tasks")
@@ -226,7 +277,8 @@ if __name__ == "__main__":
     table.add_column("Prompt Excerpt", style="green")
 
     for i, (stem, prompt) in enumerate(batch, start=1):
-        table.add_row(str(i), stem, prompt[:75] + "...")
+        clean = sanitize_stem(stem)
+        table.add_row(str(i), clean, prompt[:75] + "...")
     console.print(table)
 
     pipeline = LyriaAudioPipeline()
@@ -237,38 +289,47 @@ if __name__ == "__main__":
         "top_k": 40,
     }
 
-    results: List[Tuple[str, str]] = []
+    results: List[Tuple[str, int, str, str]] = []
     total_tasks = len(batch)
 
-    for index, (stem, prompt_text) in enumerate(batch, start=1):
+    for index, (raw_stem, prompt_text) in enumerate(batch, start=1):
+        stem = sanitize_stem(raw_stem)
         console.print(f"\n[bold yellow]Processing [{index}/{total_tasks}]:[/bold yellow] [bold white]{stem}[/bold white]")
-        rendered_file = pipeline.generate_track(
+        start_time = time.time()
+        
+        rendered_file, attempts, reason = pipeline.generate_track_with_retry(
             prompt=prompt_text,
             output_stem=stem,
             advanced_params=d50_production_settings,
+            max_retries=3,
+            initial_delay=5.0,
         )
+        elapsed = time.time() - start_time
 
         if rendered_file:
-            results.append((stem, f"[green]SUCCESS: {rendered_file.name}[/green]"))
+            results.append((stem, attempts, f"{elapsed:.1f} s", f"[green]{rendered_file.name}[/green]"))
         else:
-            results.append((stem, "[red]FAILED[/red]"))
+            results.append((stem, attempts, f"{elapsed:.1f} s", f"[red]FAILED ({reason})[/red]"))
 
         if index < total_tasks and not pipeline.stub_mode:
-            console.print("[dim]Enforcing 5.0 s API cooldown...[/dim]")
+            console.print("[dim]Enforcing 5.0 s inter-track API cooldown...[/dim]")
             time.sleep(5.0)
 
-    # Production Run Summary Table
+    # Detailed Production Run Summary Table
     summary_table = Table(title="Batch Production Run Summary")
     summary_table.add_column("Stem ID", style="magenta")
-    summary_table.add_column("Status", justify="left")
-    for stem, status in results:
-        summary_table.add_row(stem, status)
+    summary_table.add_column("Attempts", justify="center", style="cyan")
+    summary_table.add_column("Duration", justify="right", style="yellow")
+    summary_table.add_column("Result / Output Filename", justify="left")
+
+    for stem, att, dur, res in results:
+        summary_table.add_row(stem, str(att), dur, res)
     console.print("\n")
     console.print(summary_table)
 
-    successful_count = sum(1 for _, s in results if "SUCCESS" in s)
+    successful_count = sum(1 for _, _, _, r in results if "FAILED" not in r)
     if successful_count == 0 and not pipeline.stub_mode:
-        console.print("\n[bold red][Error][/bold red] All synthesis tasks failed.")
+        console.print("\n[bold red][Fatal][/bold red] All audio synthesis tasks failed.")
         sys.exit(1)
 
-    console.print(f"\n[bold green]✓ Sequence complete. {successful_count}/{total_tasks} tracks rendered to output/.[/bold green]")
+    console.print(f"\n[bold green]✓ Batch sequence complete. {successful_count}/{total_tasks} tracks rendered to output/.[/bold green]")
