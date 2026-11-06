@@ -13,15 +13,19 @@ from dotenv import load_dotenv
 from rich.console import Console
 from rich.table import Table
 
+from pathlib import Path
+
 # ==============================================================================
-# Pathlib Boilerplate (SCHLOP! Standard §1.3)
+# Pathlib Boilerplate (SCHLOP! Standard §1.3 - Extended)
 # ==============================================================================
 BASE_DIR = Path(__file__).resolve().parent
 INPUT_DIR = BASE_DIR / "input"
 OUTPUT_DIR = BASE_DIR / "output"
+PROMPTS_DIR = BASE_DIR / "prompts"
 
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 INPUT_DIR.mkdir(parents=True, exist_ok=True)
+PROMPTS_DIR.mkdir(parents=True, exist_ok=True)
 
 console = Console()
 load_dotenv(BASE_DIR / ".env")
