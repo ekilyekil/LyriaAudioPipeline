@@ -35,4 +35,5 @@ dist/
 # Project Directories (SCHLOP! Standard)
 input/
 output/
+prompts/
 *_files/
