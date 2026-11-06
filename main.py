@@ -33,9 +33,29 @@ except ImportError:
     genai = None
     types = None
 
+SONIC_PRESETS: Dict[str, Dict[str, Any]] = {
+    "controlled_grain": {
+        "temperature": 0.65,
+        "top_p": 0.90,
+        "top_k": 40,
+        "candidate_count": 1,
+    },
+    "avant_chaos": {
+        "temperature": 1.20,
+        "top_p": 0.88,
+        "top_k": 80,
+        "candidate_count": 1,
+    },
+    "pristine_minimal": {
+        "temperature": 0.35,
+        "top_p": 0.95,
+        "top_k": 20,
+        "candidate_count": 1,
+    },
+}
+
 
 def sanitize_stem(raw_stem: str) -> str:
-    """Sanitise prompt stem into a safe filename while preserving decimal indices."""
     stem = raw_stem.strip()
     stem = re.sub(r'[\\/*?:"<>|]', "_", stem)
     stem = re.sub(r"\s+", "_", stem)
@@ -43,9 +63,76 @@ def sanitize_stem(raw_stem: str) -> str:
     return stem or "unnamed_track"
 
 
-class LyriaAudioPipeline:
-    """Production audio orchestration pipeline for Google GenAI audio architectures."""
+def validate_parameters(params: Dict[str, Any], track_id: str) -> None:
+    t = params.get("temperature")
+    if t is not None and not (0.0 <= float(t) <= 2.0):
+        console.print(f"[bold red][Validation Error][/bold red] '{track_id}': temperature {t} out of bounds [0.0, 2.0].")
+        sys.exit(1)
 
+    p = params.get("top_p")
+    if p is not None and not (0.0 < float(p) <= 1.0):
+        console.print(f"[bold red][Validation Error][/bold red] '{track_id}': top_p {p} out of bounds (0.0, 1.0].")
+        sys.exit(1)
+
+    k = params.get("top_k")
+    if k is not None and int(k) < 1:
+        console.print(f"[bold red][Validation Error][/bold red] '{track_id}': top_k {k} must be >= 1.")
+        sys.exit(1)
+
+
+def parse_prompt_block(block: str, idx: int) -> Optional[Tuple[str, str, Dict[str, Any]]]:
+    lines = [line.strip() for line in block.strip().splitlines() if line.strip()]
+    if not lines:
+        return None
+
+    raw_stem = lines[0]
+    stem = sanitize_stem(raw_stem)
+
+    default_preset_name = os.getenv("LYRIA_DEFAULT_PRESET", "controlled_grain")
+    resolved_params = dict(SONIC_PRESETS.get(default_preset_name, SONIC_PRESETS["controlled_grain"]))
+
+    body_lines: List[str] = []
+    in_header = True
+
+    for line in lines[1:]:
+        if in_header and ":" in line and not line.startswith("["):
+            key, val = [part.strip() for part in line.split(":", 1)]
+            key_lower = key.lower()
+
+            if key_lower == "preset":
+                if val in SONIC_PRESETS:
+                    resolved_params.update(SONIC_PRESETS[val])
+                else:
+                    console.print(f"[bold yellow][Warning][/bold yellow] Unknown preset '{val}' on '{stem}'. Using default.")
+            elif key_lower in ("temperature", "top_p"):
+                try:
+                    resolved_params[key_lower] = float(val)
+                except ValueError:
+                    console.print(f"[bold red][Error][/bold red] Non-numeric '{key}' on '{stem}'.")
+                    sys.exit(1)
+            elif key_lower in ("top_k", "candidate_count"):
+                try:
+                    resolved_params[key_lower] = int(val)
+                except ValueError:
+                    console.print(f"[bold red][Error][/bold red] Non-integer '{key}' on '{stem}'.")
+                    sys.exit(1)
+            else:
+                in_header = False
+                body_lines.append(line)
+        else:
+            in_header = False
+            body_lines.append(line)
+
+    prompt_body = " ".join(body_lines).strip()
+    if not prompt_body:
+        console.print(f"[bold red][Error][/bold red] Block {idx} ('{stem}') has no prompt body.")
+        sys.exit(1)
+
+    validate_parameters(resolved_params, stem)
+    return stem, prompt_body, resolved_params
+
+
+class LyriaAudioPipeline:
     def __init__(self, stub_mode: bool = False) -> None:
         self.stub_mode = stub_mode or (os.getenv("LYRIA_STUB_MODE", "0") == "1")
         self.api_key = os.getenv("GEMINI_API_KEY")
@@ -99,19 +186,15 @@ class LyriaAudioPipeline:
         self,
         prompt: str,
         clean_stem: str,
-        advanced_params: Optional[Dict[str, Any]] = None,
+        advanced_params: Dict[str, Any],
     ) -> Tuple[Optional[Path], bool, str]:
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 
         config_args: Dict[str, Any] = {
             "response_modalities": ["AUDIO"],
-            "temperature": 0.65,
-            "top_p": 0.90,
-            "top_k": 40,
         }
-        if advanced_params:
-            config_args.update(advanced_params)
-            config_args.pop("response_mime_type", None)
+        config_args.update(advanced_params)
+        config_args.pop("response_mime_type", None)
 
         if self.stub_mode:
             stub_path = OUTPUT_DIR / f"{clean_stem}_{timestamp}.wav"
@@ -188,7 +271,7 @@ class LyriaAudioPipeline:
         self,
         prompt: str,
         output_stem: str,
-        advanced_params: Optional[Dict[str, Any]] = None,
+        advanced_params: Dict[str, Any],
         max_retries: int = 3,
         initial_delay: float = 3.0,
     ) -> Tuple[Optional[Path], int, str]:
@@ -228,7 +311,7 @@ class LyriaAudioPipeline:
         return None, max_retries, f"EXHAUSTED_RETRIES ({last_reason})"
 
 
-def load_batch_prompts() -> List[Tuple[str, str]]:
+def load_batch_prompts() -> List[Tuple[str, str, Dict[str, Any]]]:
     prompt_files = glob.glob(str(INPUT_DIR / "*.txt"))
     if not prompt_files:
         console.print("[bold red][Error][/bold red] No prompt files found in input/ directory.")
@@ -239,63 +322,48 @@ def load_batch_prompts() -> List[Tuple[str, str]]:
     raw_content = latest_file.read_text(encoding="utf-8")
 
     raw_blocks = raw_content.split("---")
-    parsed_prompts: List[Tuple[str, str]] = []
+    parsed_tasks: List[Tuple[str, str, Dict[str, Any]]] = []
 
     for idx, block in enumerate(raw_blocks, start=1):
-        lines = [line.strip() for line in block.strip().splitlines() if line.strip()]
-        if not lines:
-            continue
+        parsed = parse_prompt_block(block, idx)
+        if parsed:
+            parsed_tasks.append(parsed)
 
-        stem = lines[0]
-        prompt_text = " ".join(lines[1:])
-
-        if not prompt_text:
-            console.print(f"[bold red][Error][/bold red] Block {idx} ('{stem}') has no prompt body.")
-            sys.exit(1)
-
-        parsed_prompts.append((stem, prompt_text))
-
-    if not parsed_prompts:
+    if not parsed_tasks:
         console.print("[bold red][Error][/bold red] Ingested file contains no valid prompt blocks.")
         sys.exit(1)
 
-    return parsed_prompts
+    return parsed_tasks
 
 
 if __name__ == "__main__":
-    console.print("[bold cyan]SCHLOP! Studio Lyria Batch Production Engine (v1.2)[/bold cyan]")
+    console.print("[bold cyan]SCHLOP! Studio Lyria Batch Production Engine (v1.3 Cascade)[/bold cyan]")
     batch = load_batch_prompts()
 
     table = Table(title="Queued Audio Synthesis Tasks")
     table.add_column("Index", justify="right", style="cyan")
     table.add_column("Stem ID", style="magenta")
+    table.add_column("Sampling Parameters", style="yellow")
     table.add_column("Prompt Excerpt", style="green")
 
-    for i, (stem, prompt) in enumerate(batch, start=1):
-        clean = sanitize_stem(stem)
-        table.add_row(str(i), clean, prompt[:75] + "...")
+    for i, (stem, prompt, params) in enumerate(batch, start=1):
+        param_summary = f"T={params.get('temperature')} | P={params.get('top_p')} | K={params.get('top_k')}"
+        table.add_row(str(i), stem, param_summary, prompt[:65] + "...")
     console.print(table)
 
     pipeline = LyriaAudioPipeline()
-
-    d50_production_settings = {
-        "temperature": 0.65,
-        "top_p": 0.90,
-        "top_k": 40,
-    }
-
     results: List[Tuple[str, int, str, str]] = []
     total_tasks = len(batch)
 
-    for index, (raw_stem, prompt_text) in enumerate(batch, start=1):
-        stem = sanitize_stem(raw_stem)
+    for index, (stem, prompt_text, track_params) in enumerate(batch, start=1):
         console.print(f"\n[bold yellow]Processing [{index}/{total_tasks}]:[/bold yellow] [bold white]{stem}[/bold white]")
+        console.print(f"[dim]Acoustic Parameters: {track_params}[/dim]")
         start_time = time.time()
-        
+
         rendered_file, attempts, reason = pipeline.generate_track_with_retry(
             prompt=prompt_text,
             output_stem=stem,
-            advanced_params=d50_production_settings,
+            advanced_params=track_params,
             max_retries=3,
             initial_delay=3.0,
         )
