@@ -37,11 +37,8 @@ except ImportError:
 def sanitize_stem(raw_stem: str) -> str:
     """Sanitise prompt stem into a safe filename while preserving decimal indices."""
     stem = raw_stem.strip()
-    # Replace illegal filesystem characters: \ / : * ? " < > |
     stem = re.sub(r'[\\/*?:"<>|]', "_", stem)
-    # Normalise whitespace sequences to underscores
     stem = re.sub(r"\s+", "_", stem)
-    # Strip trailing dots or spaces disallowed by Windows filesystem
     stem = stem.rstrip(". ")
     return stem or "unnamed_track"
 
@@ -53,6 +50,7 @@ class LyriaAudioPipeline:
         self.stub_mode = stub_mode or (os.getenv("LYRIA_STUB_MODE", "0") == "1")
         self.api_key = os.getenv("GEMINI_API_KEY")
         self.model_name = os.getenv("LYRIA_MODEL_NAME", "lyria-3-pro-preview")
+        self.cooldown_seconds = float(os.getenv("LYRIA_COOLDOWN_SECONDS", "1.0"))
 
         if self.stub_mode:
             console.print("[yellow][STUB][/yellow] Pipeline running in deterministic offline mode.")
@@ -73,7 +71,6 @@ class LyriaAudioPipeline:
         self.client = genai.Client(api_key=self.api_key)
 
     def _generate_synthetic_wav(self, duration_seconds: float = 1.0, sample_rate: int = 48000) -> bytes:
-        """Synthesise a deterministic, silent 48 kHz 16-bit PCM WAV container for offline validation."""
         num_samples = int(duration_seconds * sample_rate)
         byte_rate = sample_rate * 2
         block_align = 2
@@ -104,7 +101,6 @@ class LyriaAudioPipeline:
         clean_stem: str,
         advanced_params: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Optional[Path], bool, str]:
-        """Dispatch a single generation attempt. Returns (Path, should_retry, reason)."""
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 
         config_args: Dict[str, Any] = {
@@ -180,11 +176,12 @@ class LyriaAudioPipeline:
 
         except Exception as exc:
             exc_str = str(exc)
-            # Permanent configuration errors should not be retried
             if "400" in exc_str or "INVALID_ARGUMENT" in exc_str:
                 return None, False, f"INVALID_ARGUMENT: {exc_str}"
             if "401" in exc_str or "403" in exc_str:
                 return None, False, f"AUTH_ERROR: {exc_str}"
+            if "404" in exc_str or "NOT_FOUND" in exc_str:
+                return None, False, f"MODEL_NOT_FOUND: {self.model_name}"
             return None, True, f"NETWORK_EXCEPTION: {exc_str}"
 
     def generate_track_with_retry(
@@ -193,9 +190,8 @@ class LyriaAudioPipeline:
         output_stem: str,
         advanced_params: Optional[Dict[str, Any]] = None,
         max_retries: int = 3,
-        initial_delay: float = 5.0,
+        initial_delay: float = 3.0,
     ) -> Tuple[Optional[Path], int, str]:
-        """Execute track generation with exponential backoff on transient errors."""
         if not prompt or not prompt.strip():
             console.print("[bold red][Error][/bold red] Cannot generate track from an empty prompt payload.")
             return None, 0, "EMPTY_PROMPT"
@@ -233,7 +229,6 @@ class LyriaAudioPipeline:
 
 
 def load_batch_prompts() -> List[Tuple[str, str]]:
-    """Implement Drop-and-Go discovery and parse multitrack delimiter syntax."""
     prompt_files = glob.glob(str(INPUT_DIR / "*.txt"))
     if not prompt_files:
         console.print("[bold red][Error][/bold red] No prompt files found in input/ directory.")
@@ -268,7 +263,7 @@ def load_batch_prompts() -> List[Tuple[str, str]]:
 
 
 if __name__ == "__main__":
-    console.print("[bold cyan]SCHLOP! Studio Lyria Batch Production Engine (v1.1 Resilient)[/bold cyan]")
+    console.print("[bold cyan]SCHLOP! Studio Lyria Batch Production Engine (v1.2)[/bold cyan]")
     batch = load_batch_prompts()
 
     table = Table(title="Queued Audio Synthesis Tasks")
@@ -302,7 +297,7 @@ if __name__ == "__main__":
             output_stem=stem,
             advanced_params=d50_production_settings,
             max_retries=3,
-            initial_delay=5.0,
+            initial_delay=3.0,
         )
         elapsed = time.time() - start_time
 
@@ -312,10 +307,9 @@ if __name__ == "__main__":
             results.append((stem, attempts, f"{elapsed:.1f} s", f"[red]FAILED ({reason})[/red]"))
 
         if index < total_tasks and not pipeline.stub_mode:
-            console.print("[dim]Enforcing 5.0 s inter-track API cooldown...[/dim]")
-            time.sleep(5.0)
+            console.print(f"[dim]Enforcing {pipeline.cooldown_seconds:.1f} s inter-track cooldown...[/dim]")
+            time.sleep(pipeline.cooldown_seconds)
 
-    # Detailed Production Run Summary Table
     summary_table = Table(title="Batch Production Run Summary")
     summary_table.add_column("Stem ID", style="magenta")
     summary_table.add_column("Attempts", justify="center", style="cyan")
