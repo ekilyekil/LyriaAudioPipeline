@@ -13,8 +13,6 @@ from dotenv import load_dotenv
 from rich.console import Console
 from rich.table import Table
 
-from pathlib import Path
-
 # ==============================================================================
 # Pathlib Boilerplate (SCHLOP! Standard §1.3 - Extended)
 # ==============================================================================
@@ -60,6 +58,7 @@ SONIC_PRESETS: Dict[str, Dict[str, Any]] = {
 
 
 def sanitize_stem(raw_stem: str) -> str:
+    """Sanitise prompt stem into a safe filename while preserving decimal indices."""
     stem = raw_stem.strip()
     stem = re.sub(r'[\\/*?:"<>|]', "_", stem)
     stem = re.sub(r"\s+", "_", stem)
@@ -68,6 +67,7 @@ def sanitize_stem(raw_stem: str) -> str:
 
 
 def validate_parameters(params: Dict[str, Any], track_id: str) -> None:
+    """Validate decoding boundaries before API dispatch."""
     t = params.get("temperature")
     if t is not None and not (0.0 <= float(t) <= 2.0):
         console.print(f"[bold red][Validation Error][/bold red] '{track_id}': temperature {t} out of bounds [0.0, 2.0].")
@@ -82,6 +82,34 @@ def validate_parameters(params: Dict[str, Any], track_id: str) -> None:
     if k is not None and int(k) < 1:
         console.print(f"[bold red][Validation Error][/bold red] '{track_id}': top_k {k} must be >= 1.")
         sys.exit(1)
+
+
+def build_safety_settings(threshold_name: str = "BLOCK_NONE") -> List[Any]:
+    """Construct permissive safety settings across all harm categories."""
+    if types is None:
+        return []
+
+    threshold_map = {
+        "BLOCK_NONE": types.HarmBlockThreshold.BLOCK_NONE,
+        "BLOCK_ONLY_HIGH": types.HarmBlockThreshold.BLOCK_ONLY_HIGH,
+        "BLOCK_MEDIUM_AND_ABOVE": types.HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE,
+    }
+    selected_threshold = threshold_map.get(
+        threshold_name.upper(), types.HarmBlockThreshold.BLOCK_NONE
+    )
+
+    categories = [
+        types.HarmCategory.HARM_CATEGORY_HARASSMENT,
+        types.HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+        types.HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
+        types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
+        types.HarmCategory.HARM_CATEGORY_CIVIC_INTEGRITY,
+    ]
+
+    return [
+        types.SafetySetting(category=cat, threshold=selected_threshold)
+        for cat in categories
+    ]
 
 
 def parse_prompt_block(block: str, idx: int) -> Optional[Tuple[str, str, Dict[str, Any]]]:
@@ -142,6 +170,7 @@ class LyriaAudioPipeline:
         self.api_key = os.getenv("GEMINI_API_KEY")
         self.model_name = os.getenv("LYRIA_MODEL_NAME", "lyria-3-pro-preview")
         self.cooldown_seconds = float(os.getenv("LYRIA_COOLDOWN_SECONDS", "1.0"))
+        self.safety_threshold = os.getenv("LYRIA_SAFETY_THRESHOLD", "BLOCK_NONE")
 
         if self.stub_mode:
             console.print("[yellow][STUB][/yellow] Pipeline running in deterministic offline mode.")
@@ -196,6 +225,7 @@ class LyriaAudioPipeline:
 
         config_args: Dict[str, Any] = {
             "response_modalities": ["AUDIO"],
+            "safety_settings": build_safety_settings(self.safety_threshold),
         }
         config_args.update(advanced_params)
         config_args.pop("response_mime_type", None)
@@ -242,12 +272,21 @@ class LyriaAudioPipeline:
             if finish_reason:
                 raw_reason = getattr(finish_reason, "name", str(finish_reason)).upper()
                 norm_reason = raw_reason.split(".")[-1]
-                blocked_reasons = ("SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII")
-                if norm_reason in blocked_reasons and not audio_bytes:
+
+                # 1. Unretryable Permanent Content Violations
+                fatal_blocks = ("SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII")
+                if norm_reason in fatal_blocks and not audio_bytes:
                     reason_msg = f"SAFETY_BLOCK ({finish_reason})"
                     if text_feedback:
                         reason_msg += f": {' '.join(text_feedback)}"
                     return None, False, reason_msg
+
+                # 2. Stochastic Recitation Filter (Retryable with Entropy Jitter)
+                if norm_reason == "RECITATION" and not audio_bytes:
+                    reason_msg = f"RECITATION_FILTER ({finish_reason})"
+                    if text_feedback:
+                        reason_msg += f": {' '.join(text_feedback)}"
+                    return None, True, reason_msg
 
             if not audio_bytes:
                 err_summary = "EMPTY_AUDIO_STREAM"
@@ -286,9 +325,21 @@ class LyriaAudioPipeline:
         clean_stem = sanitize_stem(output_stem)
         delay = initial_delay
         last_reason = "UNKNOWN"
+        active_params = dict(advanced_params)
 
         for attempt in range(1, max_retries + 1):
             if attempt > 1:
+                # Apply acoustic de-correlation jitter if previous attempt was tripped by RECITATION
+                if "RECITATION" in last_reason:
+                    orig_t = float(active_params.get("temperature", 0.65))
+                    orig_k = int(active_params.get("top_k", 40))
+                    active_params["temperature"] = round(min(2.0, orig_t + 0.08), 2)
+                    active_params["top_k"] = orig_k + 15
+                    console.print(
+                        f"[yellow][De-Correlation Jitter][/yellow] Recitation caught on attempt {attempt - 1}. "
+                        f"Perturbing latent physics: T={active_params['temperature']}, K={active_params['top_k']}"
+                    )
+
                 console.print(
                     f"[yellow][Retry][/yellow] Retry attempt {attempt}/{max_retries} for "
                     f"'{clean_stem}' after {delay:.1f} s backoff..."
@@ -299,7 +350,7 @@ class LyriaAudioPipeline:
             output_path, should_retry, reason = self._dispatch_single_attempt(
                 prompt=prompt,
                 clean_stem=clean_stem,
-                advanced_params=advanced_params,
+                advanced_params=active_params,
             )
             last_reason = reason
 
@@ -341,7 +392,7 @@ def load_batch_prompts() -> List[Tuple[str, str, Dict[str, Any]]]:
 
 
 if __name__ == "__main__":
-    console.print("[bold cyan]SCHLOP! Studio Lyria Batch Production Engine (v1.3 Cascade)[/bold cyan]")
+    console.print("[bold cyan]SCHLOP! Studio Lyria Batch Production Engine (v1.2.0)[/bold cyan]")
     batch = load_batch_prompts()
 
     table = Table(title="Queued Audio Synthesis Tasks")
