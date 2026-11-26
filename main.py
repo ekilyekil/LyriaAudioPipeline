@@ -168,7 +168,7 @@ class LyriaAudioPipeline:
     def __init__(self, stub_mode: bool = False) -> None:
         self.stub_mode = stub_mode or (os.getenv("LYRIA_STUB_MODE", "0") == "1")
         self.api_key = os.getenv("GEMINI_API_KEY")
-        self.model_name = os.getenv("LYRIA_MODEL_NAME", "lyria-3-pro-preview")
+        self.model_name = os.getenv("LYRIA_MODEL_NAME", "lyria-3.5")
         self.cooldown_seconds = float(os.getenv("LYRIA_COOLDOWN_SECONDS", "1.0"))
         self.safety_threshold = os.getenv("LYRIA_SAFETY_THRESHOLD", "BLOCK_NONE")
 

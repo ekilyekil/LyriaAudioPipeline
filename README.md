@@ -42,7 +42,7 @@ In acoustic autoregressive and diffusion models, decoding parameters operate as 
 
 ### Built-in Sonic Presets
 
-| Preset Identifier | $T$ | $\text{top\_p}$ | $\text{top\_k}$ | Acoustic Character |
+| Preset Identifier | $T$ | `top_p` | `top_k` | *Acoustic Character* |
 | :--- | :---: | :---: | :---: | :--- |
 | `pristine_minimal` | $0.35$ | $0.95$ | $20$ | High pitch-centre stability, deterministic harmonic convergence, minimal non-harmonic partials, continuous decay resolution. |
 | `controlled_grain` | $0.65$ | $0.90$ | $40$ | Balanced spectral distribution, structured metric tracking with moderate overtone variation, stable transient definition. |
